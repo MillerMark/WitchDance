@@ -107,6 +107,19 @@ export function saveFillerResumeIndex(index: number): void {
 export function loadFillerResumeIndex(): number {
   try {
     const val = localStorage.getItem(KEY_FILLER_RESUME_INDEX)
-    return val ? parseInt(val, 10) : 0
+    const n = val ? parseInt(val, 10) : 0
+    return isFinite(n) && n >= 0 ? n : 0
   } catch { return 0 }
+}
+
+/**
+ * Clears ephemeral playback session state (filler position, filler mode flag)
+ * without touching the song library, playlist, or user preferences.
+ * Call this during corruption recovery.
+ */
+export function clearSessionPlaybackState(): void {
+  try { localStorage.removeItem(KEY_FILLER_MODE_ACTIVE) } catch { /* silent */ }
+  try { localStorage.removeItem(KEY_FILLER_RESUME_INDEX) } catch { /* silent */ }
+  try { localStorage.removeItem(KEY_FILLER_OFFSET) } catch { /* silent */ }
+  try { sessionStorage.clear() } catch { /* silent */ }
 }

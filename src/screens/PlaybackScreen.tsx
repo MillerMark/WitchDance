@@ -4,7 +4,7 @@ import type { Track } from '../types/track'
 import { iosAudioUnlock } from '../audio/iosUnlock'
 import { updateMediaSession, clearMediaSession, requestWakeLock, releaseWakeLock } from '../audio/mediaSession'
 import { savePlaybackPos, clearPlaybackPos } from '../storage/playbackPos'
-import { saveFillerOffset, loadFillerOffset, saveAutoFillEnabled, loadAutoFillEnabled, saveFillerModeActive, loadFillerModeActive, saveFillerResumeIndex, loadFillerResumeIndex } from '../storage/sessionState'
+import { saveFillerOffset, loadFillerOffset, saveAutoFillEnabled, loadAutoFillEnabled, saveFillerModeActive, loadFillerModeActive, saveFillerResumeIndex, loadFillerResumeIndex, clearSessionPlaybackState } from '../storage/sessionState'
 
 declare const __COMMIT_HASH__: string
 
@@ -104,6 +104,12 @@ export function PlaybackScreen({
   const [fadeOutFinalIndex, setFadeOutFinalIndex] = useState(-1)
   const [fadeOutCountdown, setFadeOutCountdown] = useState(0)
   const [showFadePicker, setShowFadePicker] = useState(false)
+
+  // ── State corruption detection & recovery ──────────────────────────────
+  const [stateCorruptionDetected, setStateCorruptionDetected] = useState(false)
+  const [showDiagMenu, setShowDiagMenu] = useState(false)
+  const versionTapRef = useRef({ count: 0, lastTap: 0 })
+  const stuckWatchdogRef = useRef({ ticks: 0 })
   const [isFillerMode, setIsFillerMode] = useState(false)
   const [fillerElapsed, setFillerElapsed] = useState(0)
   const [fillerScheduled, setFillerScheduled] = useState(false) // New: scheduled fill state
@@ -348,12 +354,24 @@ export function PlaybackScreen({
     // Check if we should restore filler mode from previous session
     const wasInFillerMode = loadFillerModeActive()
     const savedFillerOffset = loadFillerOffset()
-    const savedResumeIndex = loadFillerResumeIndex()
+    const rawResumeIndex = loadFillerResumeIndex()
+    // Validate resume index against actual playlist length (prevent index-out-of-bounds corruption)
+    const savedResumeIndex = (rawResumeIndex >= 0 && rawResumeIndex < tracks.length)
+      ? rawResumeIndex
+      : 0
+    if (rawResumeIndex !== savedResumeIndex) {
+      console.warn('[PlaybackScreen] Corrected out-of-range fillerResumeIndex:', rawResumeIndex, '→', savedResumeIndex)
+      saveFillerResumeIndex(savedResumeIndex)
+    }
 
     if (wasInFillerMode && fillerTrack) {
       // Resume in filler mode
       console.log('[PlaybackScreen] Restoring filler mode:', { savedFillerOffset, savedResumeIndex })
-      void engine.enterFillerMode(fillerTrack, savedFillerOffset, savedResumeIndex)
+      engine.enterFillerMode(fillerTrack, savedFillerOffset, savedResumeIndex).catch((err) => {
+        console.error('[PlaybackScreen] enterFillerMode failed on restore, falling back to normal start:', err)
+        saveFillerModeActive(false)
+        engine.start(tracks, 0, audioCtx).catch(console.error)
+      })
     } else if (!resumePos) {
       // Start fresh from beginning
       engine.start(tracks, 0, audioCtx).catch(console.error)
@@ -721,11 +739,20 @@ export function PlaybackScreen({
       return
     }
 
+    let stuckTicks = 0
     const updateCountdown = () => {
       const state = engineRef.current.getPlaybackState()
       if (state) {
+        stuckTicks = 0
         const remaining = Math.max(0, Math.ceil(state.duration - state.elapsed))
         setFadeOutCountdown(remaining)
+      } else {
+        // Engine has no playback state while isFadeOut is true — potential stuck state
+        stuckTicks++
+        if (stuckTicks >= 3) {
+          triggerRecovery('isFadeOut=true but engine has no playback state for 3+ seconds')
+          stuckTicks = 0
+        }
       }
     }
 
@@ -735,10 +762,107 @@ export function PlaybackScreen({
     // Then update every second
     const interval = setInterval(updateCountdown, 1000)
     return () => clearInterval(interval)
-  }, [isFadeOut])
+  }, [isFadeOut]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Stuck state watchdog (primary corruption detector) ──────────────────
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const engine = engineRef.current
+      const diag = engine.getInternalDiagnostics()
+
+      // Ignore expected paused/stopped states
+      if (diag.intentionallyStopped || trainingPausedRef.current) {
+        stuckWatchdogRef.current.ticks = 0
+        return
+      }
+
+      // Detect: AudioContext suspended while engine has active audio nodes
+      const ctxSuspended = diag.ctxState === 'suspended'
+      const hasActiveAudio = diag.hasCurrentNode || (diag.inFillerMode as boolean)
+      if (ctxSuspended && hasActiveAudio) {
+        stuckWatchdogRef.current.ticks++
+        if (stuckWatchdogRef.current.ticks >= 3) {
+          triggerRecovery('AudioContext suspended for 3+ seconds while audio nodes are active (iOS PWA suspension)')
+          stuckWatchdogRef.current.ticks = 0
+        }
+      } else {
+        stuckWatchdogRef.current.ticks = 0
+      }
+    }, 1000)
+    return () => clearInterval(interval)
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   function handleRestartFrom(index: number) {
     setPendingAction({ type: 'restart', index, name: displayName(tracks[index]) })
+  }
+
+  // ── Corruption recovery helpers ───────────────────────────────────────
+
+  function triggerRecovery(reason: string) {
+    const engine = engineRef.current
+    console.group(`[WitchDance] 🚨 STATE CORRUPTION DETECTED: ${reason}`)
+    try {
+      const lsEntries: Record<string, string | null> = {}
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i)
+        if (k) lsEntries[k] = localStorage.getItem(k)
+      }
+      console.log('localStorage:', lsEntries)
+
+      const ssEntries: Record<string, string | null> = {}
+      for (let i = 0; i < sessionStorage.length; i++) {
+        const k = sessionStorage.key(i)
+        if (k) ssEntries[k] = sessionStorage.getItem(k)
+      }
+      console.log('sessionStorage:', ssEntries)
+
+      console.log('AudioEngine diagnostics:', engine.getInternalDiagnostics())
+      console.log('AudioEngine log:', engine.getDebugLog())
+      console.log('React playback state:', {
+        currentIndex, nextUpIndex, isFadeOut, fadeAfterThis, fadeOutFinalIndex,
+        fadeOutCountdown, isFillerMode, fillerElapsed, fillerScheduled, fillerCountdown,
+        autoFillEnabled, trainingMode, trainingPaused,
+      })
+    } catch (e) {
+      console.error('Error during diagnostic logging:', e)
+    }
+    console.groupEnd()
+    setStateCorruptionDetected(true)
+  }
+
+  function handleDoRecovery() {
+    const engine = engineRef.current
+    engine.stop()
+    clearSessionPlaybackState()
+    clearPlaybackPos()
+    window.location.reload()
+  }
+
+  function handleLogDiagnostics() {
+    triggerRecovery('Manual diagnostic request via diagnostic menu')
+    setShowDiagMenu(false)
+  }
+
+  function handleForceCtxResume() {
+    engineRef.current.forceResumeCtx().then(() => {
+      console.log('[WitchDance] AudioContext force-resumed. State:', engineRef.current.getCtxState())
+    }).catch(console.error)
+    setShowDiagMenu(false)
+  }
+
+  function handleVersionTap() {
+    const ref = versionTapRef.current
+    const now = Date.now()
+    if (now - ref.lastTap < 700) {
+      ref.count++
+    } else {
+      ref.count = 1
+    }
+    ref.lastTap = now
+    if (ref.count >= 3) {
+      ref.count = 0
+      setShowDiagMenu(true)
+    }
   }
 
   function handleSkipToEnd() {
@@ -1269,12 +1393,18 @@ export function PlaybackScreen({
           justifyContent: 'space-between',
           alignItems: 'baseline',
         }}>
-          <span style={{
-            fontSize: '0.65rem',
-            fontFamily: 'monospace',
-            color: 'rgba(255,255,255,0.45)',
-            letterSpacing: '0.04em',
-          }}>
+          <span
+            style={{
+              fontSize: '0.65rem',
+              fontFamily: 'monospace',
+              color: 'rgba(255,255,255,0.45)',
+              letterSpacing: '0.04em',
+              cursor: 'default',
+              WebkitTapHighlightColor: 'transparent',
+            }}
+            onClick={handleVersionTap}
+            onTouchEnd={(e) => { e.stopPropagation(); handleVersionTap() }}
+          >
             v1.0-{__COMMIT_HASH__}
           </span>
           {!trainingMode && (
@@ -2179,6 +2309,197 @@ export function PlaybackScreen({
               </button>
             </div>
             <button className="btn-confirm-cancel" onClick={() => setShowFadePicker(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      {/* ── State corruption recovery overlay ─────────────────────────── */}
+      {stateCorruptionDetected && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.96)',
+            zIndex: 30000,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '20px',
+            padding: '32px 24px',
+          }}
+          onClick={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+        >
+          <p style={{ fontSize: '2rem', margin: 0 }}>⚠️</p>
+          <p style={{
+            color: '#ff7070',
+            fontSize: '1.1rem',
+            fontWeight: 700,
+            textAlign: 'center',
+            margin: 0,
+            letterSpacing: '0.04em',
+          }}>
+            Detected corrupted state
+          </p>
+          <p style={{
+            color: 'rgba(255,255,255,0.8)',
+            fontSize: '0.9rem',
+            textAlign: 'center',
+            maxWidth: '300px',
+            lineHeight: 1.5,
+            margin: 0,
+          }}>
+            Recovering… Your library, playlists, and song files will be preserved.
+          </p>
+          <button
+            onClick={handleDoRecovery}
+            style={{
+              background: '#e16ffb',
+              border: 'none',
+              borderRadius: '12px',
+              padding: '14px 36px',
+              color: 'white',
+              fontSize: '1rem',
+              fontWeight: 700,
+              cursor: 'pointer',
+              marginTop: '8px',
+              WebkitTapHighlightColor: 'transparent',
+            }}
+          >
+            Recover Now
+          </button>
+          <button
+            onClick={() => setStateCorruptionDetected(false)}
+            style={{
+              background: 'transparent',
+              border: '1px solid rgba(255,255,255,0.25)',
+              borderRadius: '10px',
+              padding: '10px 24px',
+              color: 'rgba(255,255,255,0.55)',
+              fontSize: '0.85rem',
+              cursor: 'pointer',
+              WebkitTapHighlightColor: 'transparent',
+            }}
+          >
+            Dismiss (stay in broken state)
+          </button>
+          <p style={{
+            color: 'rgba(255,255,255,0.3)',
+            fontSize: '0.7rem',
+            textAlign: 'center',
+            margin: 0,
+          }}>
+            Diagnostic info logged to console
+          </p>
+        </div>
+      )}
+
+      {/* ── Diagnostic menu (triple-tap version number) ────────────────── */}
+      {showDiagMenu && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(0,0,0,0.92)',
+            zIndex: 30000,
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: '14px',
+            padding: '32px 24px',
+          }}
+          onClick={() => setShowDiagMenu(false)}
+          onTouchEnd={(e) => e.stopPropagation()}
+        >
+          <div
+            style={{
+              background: 'rgba(30,10,40,0.98)',
+              border: '1px solid rgba(225,111,251,0.3)',
+              borderRadius: '16px',
+              padding: '24px',
+              width: '100%',
+              maxWidth: '320px',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '12px',
+            }}
+            onClick={(e) => e.stopPropagation()}
+            onTouchEnd={(e) => e.stopPropagation()}
+          >
+            <p style={{
+              color: 'hsl(290, 100%, 93%)',
+              fontSize: '0.85rem',
+              fontFamily: 'monospace',
+              letterSpacing: '0.08em',
+              textTransform: 'uppercase',
+              margin: 0,
+              textAlign: 'center',
+            }}>
+              Diagnostics
+            </p>
+            <button
+              onClick={handleForceCtxResume}
+              style={{
+                background: 'rgba(225,111,251,0.15)',
+                border: '1px solid rgba(225,111,251,0.4)',
+                borderRadius: '10px',
+                padding: '12px',
+                color: 'hsl(290, 100%, 93%)',
+                fontSize: '0.9rem',
+                cursor: 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              ▶ Force AudioContext Resume
+            </button>
+            <button
+              onClick={handleLogDiagnostics}
+              style={{
+                background: 'rgba(225,111,251,0.15)',
+                border: '1px solid rgba(225,111,251,0.4)',
+                borderRadius: '10px',
+                padding: '12px',
+                color: 'hsl(290, 100%, 93%)',
+                fontSize: '0.9rem',
+                cursor: 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              📋 View Diagnostic Info (console)
+            </button>
+            <button
+              onClick={() => { clearSessionPlaybackState(); clearPlaybackPos(); window.location.reload() }}
+              style={{
+                background: 'rgba(255,80,80,0.15)',
+                border: '1px solid rgba(255,80,80,0.4)',
+                borderRadius: '10px',
+                padding: '12px',
+                color: '#ff9090',
+                fontSize: '0.9rem',
+                cursor: 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              🗑 Clear Session State + Reload
+            </button>
+            <button
+              onClick={() => setShowDiagMenu(false)}
+              style={{
+                background: 'transparent',
+                border: '1px solid rgba(255,255,255,0.2)',
+                borderRadius: '10px',
+                padding: '10px',
+                color: 'rgba(255,255,255,0.5)',
+                fontSize: '0.85rem',
+                cursor: 'pointer',
+                WebkitTapHighlightColor: 'transparent',
+              }}
+            >
+              Close
+            </button>
           </div>
         </div>
       )}

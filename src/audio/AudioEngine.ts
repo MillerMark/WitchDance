@@ -84,6 +84,40 @@ export class AudioEngine {
   }
   getDebugLog(): string[] { return [...this._log] }
 
+  getCtxState(): string { return this.ctx?.state ?? 'null' }
+
+  forceResumeCtx(): Promise<void> {
+    if (this.ctx?.state === 'suspended') return this.ctx.resume()
+    return Promise.resolve()
+  }
+
+  getInternalDiagnostics(): Record<string, unknown> {
+    return {
+      ctxState: this.ctx?.state ?? 'null',
+      ctxCurrentTime: this.ctx?.currentTime ?? null,
+      currentIndex: this._currentIndex,
+      currentDuration: this.currentDuration,
+      crossfading: this._crossfading,
+      incomingIndex: this._incomingIndex,
+      inFillerMode: this._inFillerMode,
+      fillerBufferDuration: this._fillerBuffer?.duration ?? null,
+      fillerOffset: this.getFillerOffset(),
+      resumeNextIndex: this._resumeNextIndex,
+      intentionallyStopped: this._intentionallyStopped,
+      fadeOutMode: this.fadeOutMode,
+      fadeOutFinalIndex: this._fadeOutFinalIndex,
+      fadeOutAfterThis: this._fadeOutAfterThis,
+      trainingMode: this._trainingMode,
+      autoFillEnabled: this._autoFillEnabled,
+      hasCurrentNode: !!this.currentNode,
+      hasIncomingNode: !!this.incomingNode,
+      hasIncomingFillerNode: !!this._incomingFillerNode,
+      hasFillerBuffer: !!this._fillerBuffer,
+      mediaPaused: this._mediaEl?.paused ?? null,
+      playGeneration: this._playGeneration,
+    }
+  }
+
   // ── Public API ───────────────────────────────────────────────
 
   async start(
@@ -547,6 +581,12 @@ export class AudioEngine {
     this._crossfading = false
     this._resumeNextIndex = resumeNextIndex
     this._dlog(`enterFillerMode fillerOffset=${fillerOffset.toFixed(2)} resumeNext=${resumeNextIndex}`)
+
+    // Resume AudioContext if suspended (iOS PWA autoplay policy can suspend it on restore)
+    if (this.ctx.state === 'suspended') {
+      this._dlog(`enterFillerMode: resuming suspended ctx`)
+      await this.ctx.resume()
+    }
 
     const buffer = await this._load(fillerTrack)
     if (gen !== this._playGeneration || !this.ctx || !this._streamDest) {
