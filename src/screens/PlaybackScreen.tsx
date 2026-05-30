@@ -1026,24 +1026,18 @@ export function PlaybackScreen({
 
   function handleProgressBarTouchStart(e: React.TouchEvent<HTMLDivElement>) {
     if (!trainingMode) return
-    // Always stop propagation first — touching the progress bar in training mode must never
-    // trigger the screen-level controls toggle, regardless of scrub state.
-    e.stopPropagation()
-    e.preventDefault()
     if (scrubStateRef.current === 'locked') {
-      // LOCKED → UNLOCKED: auto-pause if playing so the user can scrub immediately.
-      // (Previous design required manual pause first, causing ~95% failure rate.)
-      if (!trainingPaused) {
-        engineRef.current.pausePlayback()
-        setTrainingPaused(true)
-        trainingPausedRef.current = true
-      }
+      // LOCKED → UNLOCKED: only when paused (prevents accidental swipes while playing)
+      // Use React state instead of engine.isPaused() to avoid race condition
+      if (!trainingPaused) return
       scrubStateRef.current = 'unlocked'
     } else if (scrubStateRef.current === 'cooldown') {
       // COOLDOWN → COOLDOWN: reset the 20s timer (allows scrubbing while playing within 20s window)
       if (cooldownTimerRef.current) clearTimeout(cooldownTimerRef.current)
       cooldownTimerRef.current = null
     }
+    e.stopPropagation()
+    e.preventDefault()
     isScrubbingRef.current = true
     handleProgressBarInteraction(e.touches[0].clientX)
   }
@@ -1096,12 +1090,8 @@ export function PlaybackScreen({
   function handleProgressBarMouseDown(e: React.MouseEvent<HTMLDivElement>) {
     if (!trainingMode) return
     if (scrubStateRef.current === 'locked') {
-      // LOCKED → UNLOCKED: auto-pause if playing so the user can scrub immediately.
-      if (!trainingPaused) {
-        engineRef.current.pausePlayback()
-        setTrainingPaused(true)
-        trainingPausedRef.current = true
-      }
+      // LOCKED → UNLOCKED: only when paused
+      if (!trainingPaused) return
       scrubStateRef.current = 'unlocked'
     } else if (scrubStateRef.current === 'cooldown') {
       // COOLDOWN → COOLDOWN: reset the 20s timer
@@ -1218,17 +1208,30 @@ export function PlaybackScreen({
   }
 
   function handleScreenTouchStart(e: React.TouchEvent) {
-    // Defensive fallback: if a training-mode touch on the progress bar somehow escaped
-    // stopPropagation in handleProgressBarTouchStart, catch it here.
-    if (trainingMode && progressBarRef.current) {
+    // If scrubbing is enabled (training mode + unlocked/cooldown, or about to unlock when paused) and touch is on progress bar, let it through
+    if (trainingMode && (scrubStateRef.current !== 'locked' || engineRef.current.isPaused()) && progressBarRef.current) {
       const touch = e.touches[0]
       const rect = progressBarRef.current.getBoundingClientRect()
+      
+      console.log('[SCRUB] handleScreenTouchStart - checking bounds', {
+        touchX: touch.clientX,
+        touchY: touch.clientY,
+        rectLeft: rect.left,
+        rectRight: rect.right,
+        rectTop: rect.top,
+        rectBottom: rect.bottom
+      })
+      
+      // Check if touch is within the progress bar area
       if (
         touch.clientX >= rect.left &&
         touch.clientX <= rect.right &&
         touch.clientY >= rect.top &&
         touch.clientY <= rect.bottom
       ) {
+        // Touch is on progress bar - don't toggle controls, let scrubbing handle it
+        console.log('[SCRUB] Touch on progress bar - bypassing controls toggle')
+        e.stopPropagation() // Prevent event from bubbling up
         return
       }
     }
