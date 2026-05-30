@@ -413,6 +413,21 @@ export class AudioEngine {
       mediaPaused: this._mediaEl.paused,
     })
     
+    // FIX: Cancel any pending crossfade timer that was scheduled during scrubbing
+    // to prevent it from firing immediately after resuming and causing position snap-back.
+    // This is critical for the race condition where:
+    // 1. User scrubs (especially near end of track)
+    // 2. seek() schedules a short-delay crossfade
+    // 3. User releases → resumePlayback() called
+    // 4. Without this fix, xfade timer fires shortly after, triggering _beginXfade()
+    // 5. After 6s, _completeXfade() resets position to 0 of next track
+    if (this.xfadeTimer) {
+      console.log('[SCRUB-DEBUG] resumePlayback() cancelling pending xfade timer to prevent snap-back')
+      this._clearTimer('xfade')
+      // Reschedule based on current position to ensure natural crossfade still happens
+      this._scheduleXfade()
+    }
+    
     if (this.ctx?.state === 'suspended') void this.ctx.resume()
     this._mediaEl.play().catch(() => {})
     

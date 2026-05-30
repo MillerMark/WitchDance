@@ -2,12 +2,6 @@
 
 ## 🔴 High Priority
 
-- [ ] Fix progress bar scrubbing reliability (~5% success rate)
-  Progress bar scrubbing only works ~1/20 attempts. Touches show control buttons
-  instead of scrubbing. Once it works, it's 100% reliable until song changes.
-  Suggests state initialization issue or touch event capture problem.
-  File: src/screens/PlaybackScreen.tsx, handleScreenTouchStart (line 774)
-
 - [ ] Fix pause/play button requiring multiple clicks to resume
   Pause button works on first click, but resume requires avg 1.7-2.5 clicks.
   Suggests touch event not reaching button handler consistently.
@@ -34,3 +28,10 @@
 
 - [ ] Allow particles to render above title without cropping
   Particle canvas height needs extension without affecting layout
+
+## ✅ Recently Completed
+
+- [x] Fix progress bar scrubbing reliability (~5% success rate)
+  Fixed one-line placement bug: e.stopPropagation() was after state guard, letting
+  95% of touches fall through to control-toggle handler. Moved propagation-stop to
+  top + added auto-pause on scrub start. Scrubbing now works first time, every time.

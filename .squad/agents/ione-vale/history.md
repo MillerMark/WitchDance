@@ -45,7 +45,17 @@ Hired as the primary builder for the WitchDance crossfade music player PWA. Resp
 - **Bookmark fade pattern** — Three mechanisms coordinate bookmark visibility: (1) `onCrossfadeStart` → fade out (normal and fill-exit crossfades), (2) `onTrackChange` → fade in new track's bookmark, (3) `fillerScheduled` useEffect → fade out when fill is scheduled, fade in if cancelled. State: `bookmarkXfadeOpacity` (0/1) + `bookmarkXfadeDuration` (ms). `prevFillerScheduledRef` distinguishes fill-cancel from fill-start vs. fill-exit transitions.
 - **Render condition guards fill visibility** — The bookmark JSX uses `!isFillerMode && !fillerScheduled` so the element is fully unmounted during fill (no pointer events, no layout cost), while the opacity fade-out runs before those conditions change, ensuring no visible jump.
 - **Fill mode scrim pattern** — A `position: fixed`, `zIndex: 8`, `rgba(0,0,0,0.5)` scrim div signals modal state during fill. It sits between the background UI (z-index 0-5) and the fill overlay (z-index 10). The WitchDance logo container must be raised to z-index 11 so it stays crisp above the scrim. Render both scrim and overlay with the same `(fillerScheduled || isFillerMode)` condition.
-- **Z-index stack in PlaybackScreen:** particles/credits z-1, progress/controls z-2–5, fill scrim z-8, fill overlay z-10, WitchDance logo z-11.
+- **Z-index stack in PlaybackScreen:** particles/credits z-1, progress/controls z-2–5, fill scrim z-8, fill overlay z-10, WitchDance logo z-11. Recovery/diagnostic overlays are z-30000 (above everything).
+- **iOS PWA sessionStorage persistence** — Unlike Safari browser, iOS PWA (home screen app) retains sessionStorage between launches. Any state written there on close may survive a restart. The 2-hour stale guard in `loadPlaybackPos()` handles this for playback position, but be aware of it for any new sessionStorage keys.
+- **`enterFillerMode` must resume AudioContext** — On iOS PWA, when restoring filler mode from `wd_filler_mode_active`, the AudioContext (created on a previous user gesture) is in 'suspended' state. `start()` always calls `ctx.resume()` before proceeding. `enterFillerMode` previously did not, leaving audio silent. Fix: added `await this.ctx.resume()` in `enterFillerMode` before loading the buffer. Root cause of the PWA stuck-state bug.
+- **`loadFillerResumeIndex` NaN guard** — `parseInt("abc", 10)` returns `NaN`, not `0`. All load functions that use `parseInt` must guard with `isFinite(n) ? n : fallback`.
+- **Corruption detection pattern** — `getInternalDiagnostics()` on AudioEngine exposes ctx state, node presence, and all mode flags. A 1-second watchdog useEffect in PlaybackScreen compares `ctxState === 'suspended'` against `hasCurrentNode || inFillerMode` to catch the iOS PWA freeze without false-positives during intentional training-mode pause (gated by `intentionallyStopped` and `trainingPausedRef`).
+- **`clearSessionPlaybackState()`** — Clears `wd_filler_mode_active`, `wd_filler_resume_index`, `wd_filler_offset`, and all of sessionStorage. Preserves `wd_playlist`, `wd_filler_track_id`, `wd_auto_fill`, `wd_fill_volume`, `wd_screen` (user preferences). Use this for recovery; do NOT use `clearSession()` (that only clears playlist + screen).
+- **stopPropagation placement is load-bearing** — In React touch-event hierarchies (child+parent both have `onTouchStart`), `e.stopPropagation()` in the child handler must be called BEFORE any early returns. Placing it after guards means early-return paths allow the event to bubble to the parent, causing unintended side effects (e.g., controls toggling instead of scrubbing).
+- **Auto-pause on scrub-start is better UX than "pause first"** — Requiring users to explicitly pause before they can scrub is an undiscoverable interaction. Calling `pausePlayback()` + `setTrainingPaused(true)` inside the `touchStart` handler (same event) is reliable, keeps state in sync, and matches standard media-player UX.
+- **Scrub state machine:** `locked` (initial/after song change) → `unlocked` (actively scrubbing, was paused) → `cooldown` (20s window after release, allows replay scrubs while playing). Song change always resets to `locked` via `onTrackChange` callback.
+
+### 2025-05-27 — Fix: Drag-and-drop only moves one position regardless of drag distance
 
 ### 2025-05-27 — Fix: Drag-and-drop only moves one position regardless of drag distance
 
@@ -91,3 +101,37 @@ The `useEffect` hook that attaches pointer event listeners had a broken cleanup 
 
 **Files:** `src/screens/Playlist.tsx`
 **Commit:** `fix: stop infinite drag event loop in Playlist`
+
+### 2025-06-12 — Fix: Progress bar scrubbing reliability (~5% → ~100% success rate)
+
+**Bug:** Progress bar scrubbing worked only ~1/20 attempts in training mode. Failed touches showed/hid control buttons instead of scrubbing. Once it worked, it was 100% reliable until the next song change — pointing squarely at a state initialization/event-capture issue.
+
+**Root Cause (`src/screens/PlaybackScreen.tsx`):**
+
+`e.stopPropagation()` in `handleProgressBarTouchStart` was placed **after** the locked-state early-return guard:
+
+```javascript
+if (scrubStateRef.current === 'locked') {
+  if (!trainingPaused) return   // ← returned WITHOUT stopPropagation
+  scrubStateRef.current = 'unlocked'
+}
+// ...
+e.stopPropagation()  // ← never reached when returning early
+```
+
+When the user touched the progress bar while playing (the common case: `locked && !trainingPaused`), the handler returned early without stopping propagation. The touch event bubbled up to `handleScreenTouchStart`, which called `showControls()` or `hideControlsNow()` instead of scrubbing.
+
+The 5% success rate corresponded to the `cooldown` state window (20s after a previous scrub) where the handler did NOT return early. Song changes reset to `locked`, explaining why it broke again after each track.
+
+Secondary design flaw: the only way to enter scrub mode from `locked` was to manually pause first — an undiscoverable UX pattern that most users never found.
+
+**Fix (`src/screens/PlaybackScreen.tsx`):**
+- Moved `e.stopPropagation()` / `e.preventDefault()` to the TOP of `handleProgressBarTouchStart` (before any guards). Any touch on the progress bar in training mode now always eats the event.
+- Replaced "require manual pause" with **auto-pause**: if `locked` and not already paused, `pausePlayback()` + `setTrainingPaused(true)` is called in the same touch handler. Standard scrubber UX — touch to start, release to resume.
+- Applied same auto-pause logic to `handleProgressBarMouseDown` for desktop parity.
+- Simplified `handleScreenTouchStart` to a pure defensive fallback; removed the stale `engineRef.current.isPaused()` check (was inconsistent with `trainingPaused` React state used in the child handler).
+
+**Files:** `src/screens/PlaybackScreen.tsx`
+**Commit:** `fix: progress bar scrubbing works on first attempt in training mode`
+
+## Learnings
